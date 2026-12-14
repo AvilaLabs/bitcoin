@@ -263,7 +263,7 @@ TxValidationState ValidateInputsStandardness(const CTransaction& tx, const CCoin
     return state;
 }
 
-bool IsWitnessStandard(const CTransaction& tx, const CCoinsViewCache& mapInputs)
+bool IsWitnessStandard(const CTransaction& tx, const CCoinsViewCache& mapInputs, bool qop_scripts)
 {
     if (tx.IsCoinBase())
         return true; // Coinbases are skipped
@@ -319,13 +319,15 @@ bool IsWitnessStandard(const CTransaction& tx, const CCoinsViewCache& mapInputs)
             }
         }
 
-        // QOP spends: no annexes; tapscript leaves keep the Taproot stack item limit
+        // QOP spends: no annexes; tapscript leaves keep the Taproot stack item limit until OP_CHECKSIGQOP is enforced
         if (witnessversion == 3 && witnessprogram.size() == 32 && !p2sh) {
             std::span stack{tx.vin[i].scriptWitness.stack};
             if (stack.size() >= 2 && !stack.back().empty() && stack.back()[0] == ANNEX_TAG) return false;
             if (stack.size() >= 2 && !stack.back().empty() && (stack.back()[0] & TAPROOT_LEAF_MASK) == TAPROOT_LEAF_TAPSCRIPT) {
+                // With OP_CHECKSIGQOP, signatures (267 bytes) and tree paths (up to 4 + 16 * 24 = 388 bytes) are stack items
+                const size_t max_item = qop_scripts ? 4 + 16 * 24 : MAX_STANDARD_TAPSCRIPT_STACK_ITEM_SIZE;
                 for (const auto& item : stack.first(stack.size() - 2)) {
-                    if (item.size() > MAX_STANDARD_TAPSCRIPT_STACK_ITEM_SIZE) return false;
+                    if (item.size() > max_item) return false;
                 }
             }
         }

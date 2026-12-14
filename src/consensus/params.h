@@ -34,8 +34,10 @@ enum BuriedDeployment : int16_t {
     DEPLOYMENT_SEGWIT,
     // QOP: witness version 3 outputs (the P2QOP BIP, bip/qop.md)
     DEPLOYMENT_QOP,
+    // QOP scripts: OP_CHECKSIGQOP in version 3 tapscript; takes effect only together with DEPLOYMENT_QOP
+    DEPLOYMENT_QOP_SCRIPTS,
 };
-constexpr bool ValidDeployment(BuriedDeployment dep) { return dep <= DEPLOYMENT_QOP; }
+constexpr bool ValidDeployment(BuriedDeployment dep) { return dep <= DEPLOYMENT_QOP_SCRIPTS; }
 
 enum DeploymentPos : uint16_t {
     DEPLOYMENT_TESTDUMMY,
@@ -112,6 +114,8 @@ struct Params {
     int SegwitHeight;
     /** Block height at which QOP (witness version 3) becomes active */
     int QOPHeight{std::numeric_limits<int>::max()};
+    /** Block height at which OP_CHECKSIGQOP is defined in QOP tapscript (requires QOP active) */
+    int QOPScriptsHeight{std::numeric_limits<int>::max()};
     /** Don't warn about unknown BIP 9 activations below this height.
      * This prevents us from warning about the CSV, segwit and taproot activations. */
     int MinBIP9WarningHeight;
@@ -159,6 +163,8 @@ struct Params {
             return SegwitHeight;
         case DEPLOYMENT_QOP:
             return QOPHeight;
+        case DEPLOYMENT_QOP_SCRIPTS:
+            return QOPScriptsHeight;
         } // no default case, so the compiler can warn about missing cases
         return std::numeric_limits<int>::max();
     }

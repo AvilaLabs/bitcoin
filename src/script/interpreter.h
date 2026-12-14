@@ -150,6 +150,10 @@ enum class script_verify_flag_name : uint8_t {
     // QOP: witness version 3, 32-byte programs
     SCRIPT_VERIFY_QOP,
 
+    // QOP scripts: OP_CHECKSIGQOP in version 3 tapscript (part 2; meaningful only together with SCRIPT_VERIFY_QOP).
+    // Without it, 0xbb there is OP_SUCCESS187 as in version 1 tapscript.
+    SCRIPT_VERIFY_QOP_SCRIPTS,
+
     // Constants to point to the highest flag in use. Add new flags above this line.
     //
     SCRIPT_VERIFY_END_MARKER
@@ -262,6 +266,8 @@ struct ScriptExecutionData
     //! Whether m_validation_weight_left is initialized.
     bool m_validation_weight_left_init = false;
 
+    /** Whether this tapscript runs in a QOP (witness version 3) leaf with SCRIPT_VERIFY_QOP_SCRIPTS, where OP_CHECKSIGQOP is defined. */
+    bool m_qop = false;
     //! How much validation weight is left (decremented for every successful non-empty signature check).
     int64_t m_validation_weight_left;
 
@@ -280,7 +286,7 @@ inline constexpr uint8_t TAPROOT_LEAF_TAPSCRIPT = 0xc0;
 inline constexpr uint8_t QOP_LEAF_E = 0xe2;
 inline constexpr uint8_t QOP_LEAF_W = 0xe4;
 /** Signature-cache digest kinds: the two leaf versions, the tree form of W (0xe5, never a leaf version since
- *  leaf versions are even). */
+ *  leaf versions are even), and OP_CHECKSIGQOP. */
 inline constexpr uint8_t QOP_CACHE_KIND_E = QOP_LEAF_E;
 inline constexpr uint8_t QOP_CACHE_KIND_W_TREE = 0xe5;
 inline constexpr uint8_t QOP_CACHE_KIND_W_DATED = 0xe7;
@@ -291,8 +297,10 @@ inline constexpr size_t QOP_DATED_PATH_SIZE = 4 + 16 * QOP_DATED_HEIGHT;
 inline constexpr int64_t QOP_BLOCKS_PER_DAY = 144;
 /** A dated spend may spend only coins created at least this many blocks below its horizon (spec 5). */
 inline constexpr int64_t QOP_DATED_MATURITY = 100;
+inline constexpr uint8_t QOP_CACHE_KIND_OPCODE = 0xbb;
 inline constexpr uint8_t QOP_SIGHASH_TXWIDE = 0x04;
 inline constexpr size_t QOP_W_SIG_SIZE = 266;
+inline constexpr int64_t QOP_VALIDATION_WEIGHT_PER_CHECK = 315;
 inline constexpr size_t TAPROOT_CONTROL_BASE_SIZE = 33;
 inline constexpr size_t TAPROOT_CONTROL_NODE_SIZE = 32;
 inline constexpr size_t TAPROOT_CONTROL_MAX_NODE_COUNT = 128;
@@ -344,7 +352,7 @@ public:
         return false;
     }
 
-    /** QOP signature cache: `digest` identifies a check (leaf, message, witness items, commitment) that passed. */
+    /** QOP signature cache: `digest` identifies a check (leaf or opcode, message, witness items, commitment) that passed. */
     virtual bool QOPCacheHit(const uint256& digest) const
     {
         return false;

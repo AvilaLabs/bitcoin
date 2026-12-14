@@ -31,6 +31,8 @@ std::string DeploymentName(Consensus::BuriedDeployment dep)
         return "segwit";
     case Consensus::DEPLOYMENT_QOP:
         return "qop";
+    case Consensus::DEPLOYMENT_QOP_SCRIPTS:
+        return "qopscripts";
     } // no default case, so the compiler can warn about missing cases
     return "";
 }
@@ -49,6 +51,8 @@ std::optional<Consensus::BuriedDeployment> GetBuriedDeployment(const std::string
         return Consensus::BuriedDeployment::DEPLOYMENT_CSV;
     } else if (name == "qop") {
         return Consensus::BuriedDeployment::DEPLOYMENT_QOP;
+    } else if (name == "qopscripts") {
+        return Consensus::BuriedDeployment::DEPLOYMENT_QOP_SCRIPTS;
     }
     return std::nullopt;
 }

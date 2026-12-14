@@ -1290,6 +1290,59 @@ bool EvalScript(std::vector<std::vector<unsigned char> >& stack, const CScript& 
                 }
                 break;
 
+                case OP_CHECKSIGQOP:
+                {
+                    // QOP (qop-scripts.md section 1): only in tapscript under witness version 3; elsewhere this is OP_SUCCESS187,
+                    // which ExecuteWitnessScript handles before execution, so it is never reached here.
+                    if (sigversion != SigVersion::TAPSCRIPT || !execdata.m_qop) return set_error(serror, SCRIPT_ERR_BAD_OPCODE);
+                    // (sig path pubkey -- bool)
+                    if (stack.size() < 3) return set_error(serror, SCRIPT_ERR_INVALID_STACK_OPERATION);
+                    const valtype& sig = stacktop(-3);
+                    const valtype& path = stacktop(-2);
+                    const valtype& pubkey = stacktop(-1);
+                    if (pubkey.size() != 48) return set_error(serror, SCRIPT_ERR_QOP_W_SIG);
+                    const bool success = !sig.empty();
+                    // A key that doesn't sign takes two empty items and nothing else (qop-scripts.md section 1), so no third party can pad its slot.
+                    if (!success && !path.empty()) return set_error(serror, SCRIPT_ERR_QOP_STACK);
+                    if (success) {
+                        assert(execdata.m_validation_weight_left_init);
+                        // The path is charged too (qop-scripts.md section 1): an h = 24 path pushed once and checked many times
+                        // would otherwise cost 1.11x Taproot's worst block per WU with the portable SHA-256.
+                        execdata.m_validation_weight_left -= QOP_VALIDATION_WEIGHT_PER_CHECK + static_cast<int64_t>(path.size() / 4);
+                        if (execdata.m_validation_weight_left < 0) return set_error(serror, SCRIPT_ERR_TAPSCRIPT_VALIDATION_WEIGHT);
+                        uint256 ps;
+                        size_t h = 0;
+                        uint32_t j = 0;
+                        if (path.empty()) {
+                            std::copy(pubkey.begin(), pubkey.begin() + 16, ps.begin());
+                        } else {
+                            if (!QOPParsePath(path, h, j)) return set_error(serror, SCRIPT_ERR_QOP_STACK);
+                            ps = QOPSeed(std::span<const unsigned char>(pubkey.data(), 16), std::span<const unsigned char>(path.data(), 4));
+                        }
+                        std::span<const unsigned char> body{sig};
+                        uint256 m;
+                        if (!checker.QOPMessage(body, QOP_W_SIG_SIZE, SigVersion::TAPSCRIPT, execdata, m)) return set_error(serror, SCRIPT_ERR_QOP_W_SIG);
+                        const uint256 digest = QOPCacheDigest(QOP_CACHE_KIND_OPCODE, m, std::span<const unsigned char>(pubkey.data() + 16, 32), {sig, path, std::span<const unsigned char>(pubkey.data(), 16)});
+                        if (!checker.QOPCacheHit(digest)) {
+                            unsigned char key[32];
+                            if (!QOPRecoverKey(ps.begin(), m.begin(), body, key)) return set_error(serror, SCRIPT_ERR_QOP_W_SIG);
+                            uint256 commit;
+                            if (path.empty()) {
+                                std::copy(key, key + 32, commit.begin());
+                            } else {
+                                commit = QOPTreeContent(pubkey.data(), path, h, j, key);
+                            }
+                            if (!std::equal(commit.begin(), commit.end(), pubkey.begin() + 16)) return set_error(serror, SCRIPT_ERR_QOP_W_SIG);
+                            checker.QOPCacheStore(digest);
+                        }
+                    }
+                    popstack(stack);
+                    popstack(stack);
+                    popstack(stack);
+                    stack.push_back(success ? vchTrue : vchFalse);
+                }
+                break;
+
                 case OP_CHECKMULTISIG:
                 case OP_CHECKMULTISIGVERIFY:
                 {
@@ -2267,7 +2320,7 @@ static bool ExecuteWitnessScript(const std::span<const valtype>& stack_span, con
                 return set_error(serror, SCRIPT_ERR_BAD_OPCODE);
             }
             // New opcodes will be listed here. May use a different sigversion to modify existing opcodes.
-            if (IsOpSuccess(opcode)) {
+            if (IsOpSuccess(opcode) && !(opcode == OP_CHECKSIGQOP && execdata.m_qop)) {
                 if (flags & SCRIPT_VERIFY_DISCOURAGE_OP_SUCCESS) {
                     return set_error(serror, SCRIPT_ERR_DISCOURAGE_OP_SUCCESS);
                 }
@@ -2530,6 +2583,8 @@ static bool VerifyWitnessProgram(const CScriptWitness& witness, int witversion, 
             exec_script = CScript(script.begin(), script.end());
             execdata.m_validation_weight_left = ::GetSerializeSize(witness.stack) + VALIDATION_WEIGHT_OFFSET;
             execdata.m_validation_weight_left_init = true;
+            // OP_CHECKSIGQOP is defined here (qop-scripts.md section 1) once part 2 is enforced; before that 0xbb is OP_SUCCESS187
+            execdata.m_qop = (flags & SCRIPT_VERIFY_QOP_SCRIPTS) != 0;
             return ExecuteWitnessScript(stack, exec_script, flags, SigVersion::TAPSCRIPT, checker, execdata, serror);
         }
         if (flags & SCRIPT_VERIFY_DISCOURAGE_UPGRADABLE_TAPROOT_VERSION) {
@@ -2743,6 +2798,7 @@ const std::map<std::string, script_verify_flag_name>& ScriptFlagNamesToEnum()
         FLAG_NAME(DISCOURAGE_OP_SUCCESS),
         FLAG_NAME(DISCOURAGE_UPGRADABLE_TAPROOT_VERSION),
         FLAG_NAME(QOP),
+        FLAG_NAME(QOP_SCRIPTS),
     };
 #undef FLAG_NAME
     return g_names_to_enum;

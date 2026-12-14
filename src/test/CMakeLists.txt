@@ -151,6 +151,7 @@ target_json_data_sources(test_bitcoin
   data/key_io_invalid.json
   data/key_io_valid.json
   data/qop_vectors.json
+  data/qop_vectors_scripts.json
   data/script_tests.json
   data/sighash.json
   data/siphash.json

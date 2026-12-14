@@ -210,6 +210,9 @@ enum opcodetype
     // Opcode added by BIP 342 (Tapscript)
     OP_CHECKSIGADD = 0xba,
 
+    // QOP (witness version 3 tapscript only; OP_SUCCESS187 elsewhere)
+    OP_CHECKSIGQOP = 0xbb,
+
     OP_INVALIDOPCODE = 0xff,
 };
 

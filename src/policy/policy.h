@@ -108,7 +108,8 @@ inline constexpr script_verify_flags MANDATORY_SCRIPT_VERIFY_FLAGS{SCRIPT_VERIFY
                                                              SCRIPT_VERIFY_CHECKSEQUENCEVERIFY |
                                                              SCRIPT_VERIFY_WITNESS |
                                                              SCRIPT_VERIFY_TAPROOT |
-                                                             SCRIPT_VERIFY_QOP};
+                                                             SCRIPT_VERIFY_QOP |
+                                                             SCRIPT_VERIFY_QOP_SCRIPTS};
 
 /**
  * Standard script verification flags that standard transactions will comply
@@ -169,9 +170,10 @@ TxValidationState ValidateInputsStandardness(const CTransaction& tx, const CCoin
 * 3600bytes witnessScript size, 80bytes per witness stack element, 100 witness stack elements
 * These limits are adequate for multisignatures up to n-of-100 using OP_CHECKSIG, OP_ADD, and OP_EQUAL.
 *
-* Also enforce a maximum stack item size limit and no annexes for tapscript spends.
+* Also enforce a maximum stack item size limit and no annexes for tapscript spends. With `qop_scripts` (OP_CHECKSIGQOP is
+* enforced by the next block) version 3 tapscript may carry QOP signatures and tree paths as stack items.
 */
-bool IsWitnessStandard(const CTransaction& tx, const CCoinsViewCache& mapInputs);
+bool IsWitnessStandard(const CTransaction& tx, const CCoinsViewCache& mapInputs, bool qop_scripts = false);
 /**
  * Check whether this transaction spends any witness program but P2A, including not-yet-defined ones.
  * May return `false` early for consensus-invalid transactions.

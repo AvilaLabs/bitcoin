@@ -83,6 +83,9 @@ void CChainParams::ApplyDeploymentOptions(const DeploymentOptions& opts)
         case Consensus::BuriedDeployment::DEPLOYMENT_QOP:
             consensus.QOPHeight = int{height};
             break;
+        case Consensus::BuriedDeployment::DEPLOYMENT_QOP_SCRIPTS:
+            consensus.QOPScriptsHeight = int{height};
+            break;
         case Consensus::BuriedDeployment::DEPLOYMENT_HEIGHTINCB:
             consensus.BIP34Height = int{height};
             break;
@@ -603,6 +606,7 @@ public:
         consensus.CSVHeight = 1;    // Always active unless overridden
         consensus.SegwitHeight = 0; // Always active unless overridden
         consensus.QOPHeight = 0; // QOP: always active on regtest unless overridden
+        consensus.QOPScriptsHeight = 0; // QOP scripts: likewise
         consensus.MinBIP9WarningHeight = 0;
         consensus.powLimit = uint256{"7fffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"};
         consensus.nPowTargetTimespan = 24 * 60 * 60; // one day

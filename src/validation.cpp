@@ -703,6 +703,15 @@ private:
     // only invoke this on transactions that have otherwise passed policy checks.
     bool PolicyScriptChecks(Workspace& ws) EXCLUSIVE_LOCKS_REQUIRED(cs_main, m_pool.cs);
 
+    /** Whether the next block enforces OP_CHECKSIGQOP (QOP scripts, which need QOP). */
+    bool QOPScriptsActiveAfterTip() const EXCLUSIVE_LOCKS_REQUIRED(cs_main)
+    {
+        const CBlockIndex* tip = m_active_chainstate.m_chain.Tip();
+        const ChainstateManager& chainman = m_active_chainstate.m_chainman;
+        return DeploymentActiveAfter(tip, chainman, Consensus::DEPLOYMENT_QOP) &&
+               DeploymentActiveAfter(tip, chainman, Consensus::DEPLOYMENT_QOP_SCRIPTS);
+    }
+
     // Re-run the script checks, using consensus flags, and try to cache the
     // result in the scriptcache. This should be done after
     // PolicyScriptChecks(). This requires that all inputs either be in our
@@ -930,7 +939,7 @@ bool MemPoolAccept::PreChecks(ATMPArgs& args, Workspace& ws)
     }
 
     // Check for non-standard witnesses.
-    if (tx.HasWitness() && m_pool.m_opts.require_standard && !IsWitnessStandard(tx, m_view)) {
+    if (tx.HasWitness() && m_pool.m_opts.require_standard && !IsWitnessStandard(tx, m_view, QOPScriptsActiveAfterTip())) {
         return state.Invalid(TxValidationResult::TX_WITNESS_MUTATED, "bad-witness-nonstandard");
     }
 
@@ -1165,7 +1174,10 @@ bool MemPoolAccept::PolicyScriptChecks(Workspace& ws)
     const CTransaction& tx = *ws.m_ptx;
     TxValidationState& state = ws.m_state;
 
-    constexpr script_verify_flags scriptVerifyFlags = STANDARD_SCRIPT_VERIFY_FLAGS;
+    // Until the next block enforces OP_CHECKSIGQOP, 0xbb in a QOP leaf is OP_SUCCESS187 here, which the standard flags
+    // discourage: such spends stay out of the mempool.
+    script_verify_flags scriptVerifyFlags = STANDARD_SCRIPT_VERIFY_FLAGS;
+    if (!QOPScriptsActiveAfterTip()) scriptVerifyFlags &= ~SCRIPT_VERIFY_QOP_SCRIPTS;
 
     // Check input scripts and signatures.
     // This is done last to help prevent CPU exhaustion denial-of-service attacks.
@@ -2342,9 +2354,12 @@ script_verify_flags GetBlockScriptFlags(const CBlockIndex& block_index, const Ch
         flags |= SCRIPT_VERIFY_NULLDUMMY;
     }
 
-    // QOP (witness version 3)
+    // QOP (witness version 3), and its OP_CHECKSIGQOP (which needs QOP)
     if (DeploymentActiveAt(block_index, chainman, Consensus::DEPLOYMENT_QOP)) {
         flags |= SCRIPT_VERIFY_QOP;
+        if (DeploymentActiveAt(block_index, chainman, Consensus::DEPLOYMENT_QOP_SCRIPTS)) {
+            flags |= SCRIPT_VERIFY_QOP_SCRIPTS;
+        }
     }
 
     return flags;
