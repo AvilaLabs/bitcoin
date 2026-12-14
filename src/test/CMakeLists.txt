@@ -84,6 +84,7 @@ add_executable(test_bitcoin
   prevector_tests.cpp
   private_broadcast_tests.cpp
   psbt_tests.cpp
+  qop_tests.cpp
   random_tests.cpp
   rbf_tests.cpp
   rest_tests.cpp
@@ -149,6 +150,7 @@ target_json_data_sources(test_bitcoin
   data/blockfilters.json
   data/key_io_invalid.json
   data/key_io_valid.json
+  data/qop_vectors.json
   data/script_tests.json
   data/sighash.json
   data/siphash.json

@@ -231,7 +231,8 @@ TxValidationState ValidateInputsStandardness(const CTransaction& tx, const CCoin
         if (whichType == TxoutType::NONSTANDARD) {
             state.Invalid(TxValidationResult::TX_INPUTS_NOT_STANDARD, "bad-txns-nonstandard-inputs", strprintf("input %u script unknown", i));
             return state;
-        } else if (whichType == TxoutType::WITNESS_UNKNOWN) {
+        } else if (whichType == TxoutType::WITNESS_UNKNOWN && !(prev.scriptPubKey.size() == 34 && prev.scriptPubKey[0] == OP_3 && prev.scriptPubKey[1] == 32)) {
+            // QOP (witness version 3, 32-byte program) is allowed; activation is checked in MemPoolAccept.
             // WITNESS_UNKNOWN failures are typically also caught with a policy
             // flag in the script interpreter, but it can be helpful to catch
             // this type of NONSTANDARD transaction earlier in transaction
@@ -315,6 +316,17 @@ bool IsWitnessStandard(const CTransaction& tx, const CCoinsViewCache& mapInputs)
             for (unsigned int j = 0; j < sizeWitnessStack; j++) {
                 if (tx.vin[i].scriptWitness.stack[j].size() > MAX_STANDARD_P2WSH_STACK_ITEM_SIZE)
                     return false;
+            }
+        }
+
+        // QOP spends: no annexes; tapscript leaves keep the Taproot stack item limit
+        if (witnessversion == 3 && witnessprogram.size() == 32 && !p2sh) {
+            std::span stack{tx.vin[i].scriptWitness.stack};
+            if (stack.size() >= 2 && !stack.back().empty() && stack.back()[0] == ANNEX_TAG) return false;
+            if (stack.size() >= 2 && !stack.back().empty() && (stack.back()[0] & TAPROOT_LEAF_MASK) == TAPROOT_LEAF_TAPSCRIPT) {
+                for (const auto& item : stack.first(stack.size() - 2)) {
+                    if (item.size() > MAX_STANDARD_TAPSCRIPT_STACK_ITEM_SIZE) return false;
+                }
             }
         }
 

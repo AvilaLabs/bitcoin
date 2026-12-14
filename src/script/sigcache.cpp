@@ -26,10 +26,13 @@ SignatureCache::SignatureCache(const size_t max_size_bytes)
     // 'S' for Schnorr (followed by 0 bytes).
     static constexpr unsigned char PADDING_ECDSA[32] = {'E'};
     static constexpr unsigned char PADDING_SCHNORR[32] = {'S'};
+    static constexpr unsigned char PADDING_QOP[32] = {'Q'};
     m_salted_hasher_ecdsa.Write(nonce.begin(), 32);
     m_salted_hasher_ecdsa.Write(PADDING_ECDSA, 32);
     m_salted_hasher_schnorr.Write(nonce.begin(), 32);
     m_salted_hasher_schnorr.Write(PADDING_SCHNORR, 32);
+    m_salted_hasher_qop.Write(nonce.begin(), 32);
+    m_salted_hasher_qop.Write(PADDING_QOP, 32);
 
     const auto [num_elems, approx_size_bytes] = setValid.setup_bytes(max_size_bytes);
     LogInfo("Using %zu MiB out of %zu MiB requested for signature cache, able to store %zu elements",
@@ -46,6 +49,12 @@ void SignatureCache::ComputeEntrySchnorr(uint256& entry, const uint256& hash, st
 {
     CSHA256 hasher = m_salted_hasher_schnorr;
     hasher.Write(hash.begin(), 32).Write(pubkey.data(), pubkey.size()).Write(sig.data(), sig.size()).Finalize(entry.begin());
+}
+
+void SignatureCache::ComputeEntryQOP(uint256& entry, const uint256& digest) const
+{
+    CSHA256 hasher = m_salted_hasher_qop;
+    hasher.Write(digest.begin(), 32).Finalize(entry.begin());
 }
 
 bool SignatureCache::Get(const uint256& entry, const bool erase)
@@ -81,4 +90,19 @@ bool CachingTransactionSignatureChecker::VerifySchnorrSignature(std::span<const 
     if (!TransactionSignatureChecker::VerifySchnorrSignature(sig, pubkey, sighash)) return false;
     if (store) m_signature_cache.Set(entry);
     return true;
+}
+
+bool CachingTransactionSignatureChecker::QOPCacheHit(const uint256& digest) const
+{
+    uint256 entry;
+    m_signature_cache.ComputeEntryQOP(entry, digest);
+    return m_signature_cache.Get(entry, !store);
+}
+
+void CachingTransactionSignatureChecker::QOPCacheStore(const uint256& digest) const
+{
+    if (!store) return;
+    uint256 entry;
+    m_signature_cache.ComputeEntryQOP(entry, digest);
+    m_signature_cache.Set(entry);
 }

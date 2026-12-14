@@ -5,6 +5,7 @@
 
 #include <script/interpreter.h>
 
+#include <crypto/common.h>
 #include <crypto/ripemd160.h>
 #include <crypto/sha1.h>
 #include <crypto/sha256.h>
@@ -16,7 +17,11 @@
 #include <tinyformat.h>
 #include <uint256.h>
 
+#include <secp256k1.h>
+#include <secp256k1_schnorrsig.h>
+
 #include <algorithm>
+#include <type_traits>
 #include <cassert>
 #include <compare>
 #include <cstring>
@@ -24,6 +29,179 @@
 #include <stdexcept>
 
 typedef std::vector<unsigned char> valtype;
+
+/** QOP (spec 3.2): parse a tree path be32(j) || N_1..N_h with 1 <= h <= 24, 16-byte nodes and j < 2^h. */
+static bool QOPParsePath(std::span<const unsigned char> path, size_t& h, uint32_t& j)
+{
+    if (path.size() < 4 + 16 || path.size() > 4 + 16 * 24 || (path.size() - 4) % 16 != 0) return false;
+    h = (path.size() - 4) / 16;
+    j = ReadBE32(path.data());
+    return (j >> h) == 0;
+}
+
+/** QOP (spec 3.2, qop-scripts.md section 1): H_QOP/seed(prefix || suffix), first 16 bytes used by callers. The W leaf's prefix is the
+ *  whole sibling list c[1:] (32m bytes); the opcode's is the key's 16-byte pt. */
+static uint256 QOPSeed(std::span<const unsigned char> prefix, std::span<const unsigned char> suffix)
+{
+    HashWriter h{TaggedHash("QOP/seed")};
+    h.write(std::as_bytes(prefix));
+    h.write(std::as_bytes(suffix));
+    return h.GetSHA256();
+}
+
+/** QOP (spec 3.1): g = H_QOP/gate(kappa)[0:16], the gate hash an E leaf carries. */
+static void QOPGate(std::span<const unsigned char> kappa, unsigned char g[16])
+{
+    HashWriter h{TaggedHash("QOP/gate")};
+    h.write(std::as_bytes(kappa));
+    const uint256 r = h.GetSHA256();
+    std::copy(r.begin(), r.begin() + 16, g);
+}
+
+/** QOP (spec 2 step 5, 3.1): H_QOP/sib of 16 bytes, the node a W leaf enters the tree through (and the one E's pair form names). */
+static uint256 QOPSib(std::span<const unsigned char> x16)
+{
+    HashWriter h{TaggedHash("QOP/sib")};
+    h.write(std::as_bytes(x16));
+    return h.GetSHA256();
+}
+
+/** QOP (spec 3.2): tree content for key K at the position and path given (path already parsed). */
+static uint256 QOPTreeContent(const unsigned char pt[16], std::span<const unsigned char> path, size_t h, uint32_t j, const unsigned char key[32])
+{
+    HashWriter lh{TaggedHash("QOP/leaf")};
+    lh.write(std::as_bytes(std::span<const unsigned char>(pt, 16)));
+    lh.write(std::as_bytes(path.first(4)));
+    lh.write(std::as_bytes(std::span<const unsigned char>(key, 32)));
+    uint256 r = lh.GetSHA256();
+    for (size_t l = 1; l <= h; l++) {
+        const unsigned char* sib = path.data() + 4 + 16 * (l - 1);
+        const bool right = (j >> (l - 1)) & 1;
+        unsigned char pos[4];
+        WriteBE32(pos, j >> l);
+        const unsigned char lvl = (unsigned char)l;
+        HashWriter nh{TaggedHash("QOP/node")};
+        nh.write(std::as_bytes(std::span<const unsigned char>(pt, 16)));
+        nh.write(std::as_bytes(std::span<const unsigned char>(&lvl, 1)));
+        nh.write(std::as_bytes(std::span<const unsigned char>(pos, 4)));
+        nh.write(std::as_bytes(std::span<const unsigned char>(right ? sib : r.begin(), 16)));
+        nh.write(std::as_bytes(std::span<const unsigned char>(right ? r.begin() : sib, 16)));
+        r = nh.GetSHA256();
+    }
+    const unsigned char hb = (unsigned char)h;
+    HashWriter th{TaggedHash("QOP/tree")};
+    th.write(std::as_bytes(std::span<const unsigned char>(pt, 16)));
+    th.write(std::as_bytes(std::span<const unsigned char>(&hb, 1)));
+    th.write(std::as_bytes(std::span<const unsigned char>(r.begin(), 16)));
+    return th.GetSHA256();
+}
+
+static bool QOPRecoverKey(const unsigned char ps[16], const unsigned char m[32], std::span<const unsigned char> sig, unsigned char out_key[32]);
+
+/** QOP (spec 3.2.1): dseed(pt, j, kind, idx...) = H_QOP/dseed(pt || be32(j) || byte(kind) || be32(idx)...)[0:16]. */
+static uint256 QOPDSeed(const unsigned char pt[16], uint32_t j, unsigned char kind, std::initializer_list<uint32_t> idx)
+{
+    HashWriter h{TaggedHash("QOP/dseed")};
+    h.write(std::as_bytes(std::span<const unsigned char>(pt, 16)));
+    unsigned char b[4];
+    WriteBE32(b, j);
+    h.write(std::as_bytes(std::span<const unsigned char>(b, 4)));
+    h.write(std::as_bytes(std::span<const unsigned char>(&kind, 1)));
+    for (const uint32_t x : idx) {
+        WriteBE32(b, x);
+        h.write(std::as_bytes(std::span<const unsigned char>(b, 4)));
+    }
+    return h.GetSHA256();
+}
+
+/** QOP (spec 3.2.1): the leaf hash tag(tw || be32(x) || K)[0:16], tag "QOP/leaf" or "QOP/certleaf". */
+static uint256 QOPDatedLeaf(const char* tag, const unsigned char tw[16], uint32_t x, const unsigned char key[32])
+{
+    HashWriter h{TaggedHash(tag)};
+    h.write(std::as_bytes(std::span<const unsigned char>(tw, 16)));
+    unsigned char b[4];
+    WriteBE32(b, x);
+    h.write(std::as_bytes(std::span<const unsigned char>(b, 4)));
+    h.write(std::as_bytes(std::span<const unsigned char>(key, 32)));
+    return h.GetSHA256();
+}
+
+/** QOP (spec 3.2.1): Up(tw, x, r, nodes), the tree walk of spec 3.2 with tweak tw in place of pt, over `levels` 16-byte nodes. */
+static uint256 QOPUp(const unsigned char tw[16], uint32_t x, uint256 r, const unsigned char* nodes, size_t levels)
+{
+    for (size_t l = 1; l <= levels; l++) {
+        const unsigned char* sib = nodes + 16 * (l - 1);
+        const bool right = (x >> (l - 1)) & 1;
+        unsigned char pos[4];
+        WriteBE32(pos, x >> l);
+        const unsigned char lvl = (unsigned char)l;
+        HashWriter nh{TaggedHash("QOP/node")};
+        nh.write(std::as_bytes(std::span<const unsigned char>(tw, 16)));
+        nh.write(std::as_bytes(std::span<const unsigned char>(&lvl, 1)));
+        nh.write(std::as_bytes(std::span<const unsigned char>(pos, 4)));
+        nh.write(std::as_bytes(std::span<const unsigned char>(right ? sib : r.begin(), 16)));
+        nh.write(std::as_bytes(std::span<const unsigned char>(right ? r.begin() : sib, 16)));
+        r = nh.GetSHA256();
+    }
+    return r;
+}
+
+/** QOP (spec 3.2.1): H_QOP/era or H_QOP/cert over (tweak || 16-byte root), the fixed message the era and certificate keys sign. */
+static uint256 QOPLinkMessage(const char* tag, const unsigned char tw[16], const uint256& root)
+{
+    HashWriter h{TaggedHash(tag)};
+    h.write(std::as_bytes(std::span<const unsigned char>(tw, 16)));
+    h.write(std::as_bytes(std::span<const unsigned char>(root.begin(), 16)));
+    return h.GetSHA256();
+}
+
+/** QOP (spec 3.2.1): the tree content of the dated form. `stack` is [sig body, dpath, esig, epath, csig, path] with the
+ *  day signature already split from its hash type; `m` is the message it signs. Fails on any length or index that is not
+ *  allowed or on any signature that does not recover a key. Sets `day` = e * 2^14 + i. */
+static bool QOPDatedContent(std::span<const unsigned char> c1, const unsigned char pt[16], std::span<const unsigned char> sig, std::span<const valtype> stack, const uint256& m, uint256& content, uint64_t& day)
+{
+    const valtype &dpath = stack[1], &esig = stack[2], &epath = stack[3], &csig = stack[4], &path = stack[5];
+    size_t h;
+    uint32_t j;
+    if (!QOPParsePath(path, h, j)) return false;
+    if (dpath.size() != QOP_DATED_PATH_SIZE || epath.size() != QOP_DATED_PATH_SIZE) return false;
+    if (esig.size() != QOP_W_SIG_SIZE || csig.size() != QOP_W_SIG_SIZE) return false;
+    const uint32_t i = ReadBE32(dpath.data()), e = ReadBE32(epath.data());
+    if ((i >> QOP_DATED_HEIGHT) != 0 || (e >> QOP_DATED_HEIGHT) != 0) return false;
+    const uint256 pk = QOPDSeed(pt, j, 4, {e, i}), pd = QOPDSeed(pt, j, 2, {e}), pe = QOPDSeed(pt, j, 3, {e}), pb = QOPDSeed(pt, j, 1, {});
+    unsigned char pcj[4];
+    WriteBE32(pcj, j);
+    const uint256 pc = QOPSeed(c1, std::span<const unsigned char>(pcj, 4));
+    unsigned char key[32];
+    if (!QOPRecoverKey(pk.begin(), m.begin(), sig, key)) return false;
+    const uint256 rd = QOPUp(pd.begin(), i, QOPDatedLeaf("QOP/leaf", pd.begin(), i, key), dpath.data() + 4, QOP_DATED_HEIGHT);
+    const uint256 era_msg = QOPLinkMessage("QOP/era", pd.begin(), rd);
+    if (!QOPRecoverKey(pe.begin(), era_msg.begin(), esig, key)) return false;
+    const uint256 rb = QOPUp(pb.begin(), e, QOPDatedLeaf("QOP/leaf", pb.begin(), e, key), epath.data() + 4, QOP_DATED_HEIGHT);
+    const uint256 cert_msg = QOPLinkMessage("QOP/cert", pb.begin(), rb);
+    if (!QOPRecoverKey(pc.begin(), cert_msg.begin(), csig, key)) return false;
+    const uint256 r = QOPUp(pt, j, QOPDatedLeaf("QOP/certleaf", pt, j, key), path.data() + 4, h);
+    const unsigned char hb = (unsigned char)h;
+    HashWriter th{TaggedHash("QOP/tree")};
+    th.write(std::as_bytes(std::span<const unsigned char>(pt, 16)));
+    th.write(std::as_bytes(std::span<const unsigned char>(&hb, 1)));
+    th.write(std::as_bytes(std::span<const unsigned char>(r.begin(), 16)));
+    content = th.GetSHA256();
+    day = ((uint64_t)e << QOP_DATED_HEIGHT) | i;
+    return true;
+}
+
+/** Identifies one QOP check for the signature cache: kind (leaf version, or 0xbb for the opcode), the message, the
+ *  32 bytes the check commits to (the program, or for the opcode the 32 bytes after pt), and every witness item the
+ *  check reads, each length-prefixed. Equal digests mean the same deterministic check. */
+static uint256 QOPCacheDigest(uint8_t kind, const uint256& m, std::span<const unsigned char> commit, std::initializer_list<std::span<const unsigned char>> items)
+{
+    HashWriter h{};
+    h << kind << m;
+    h.write(std::as_bytes(commit));
+    for (const auto& it : items) h << std::vector<unsigned char>(it.begin(), it.end());
+    return h.GetSHA256();
+}
 
 namespace {
 
@@ -1413,6 +1591,7 @@ template <class T>
 void PrecomputedTransactionData::Init(const T& txTo, std::vector<CTxOut>&& spent_outputs, bool force)
 {
     assert(!m_spent_outputs_ready);
+    m_qop.Clear();   // facts, followers and the cached transaction-wide message belong to one transaction
 
     m_spent_outputs = std::move(spent_outputs);
     if (!m_spent_outputs.empty()) {
@@ -1426,7 +1605,8 @@ void PrecomputedTransactionData::Init(const T& txTo, std::vector<CTxOut>&& spent
     for (size_t inpos = 0; inpos < txTo.vin.size() && !(uses_bip143_segwit && uses_bip341_taproot); ++inpos) {
         if (!txTo.vin[inpos].scriptWitness.IsNull()) {
             if (m_spent_outputs_ready && m_spent_outputs[inpos].scriptPubKey.size() == 2 + WITNESS_V1_TAPROOT_SIZE &&
-                m_spent_outputs[inpos].scriptPubKey[0] == OP_1) {
+                (m_spent_outputs[inpos].scriptPubKey[0] == OP_1 || m_spent_outputs[inpos].scriptPubKey[0] == OP_3)) {
+                // QOP (witness version 3, 32-byte program) uses the same BIP 341 precomputed hashes.
                 // Treat every witness-bearing spend with 34-byte scriptPubKey that starts with OP_1 as a Taproot
                 // spend. This only works if spent_outputs was provided as well, but if it wasn't, actual validation
                 // will fail anyway. Note that this branch may trigger for scriptPubKeys that aren't actually segwit
@@ -1836,6 +2016,240 @@ bool GenericTransactionSignatureChecker<T>::CheckSequence(const CScriptNum& nSeq
 }
 
 // explicit instantiation
+// ---------------------------------------------------------------------------------------------------------------------
+// QOP (witness version 3). Spec: the P2QOP BIP (bip/qop.md). Section numbers below refer to it; OP_CHECKSIGQOP is in bip/qop-scripts.md.
+
+static bool QOPIsV1V3Program(const CScript& spk) { return spk.size() == 34 && (spk[0] == OP_1 || spk[0] == OP_3) && spk[1] == 32; }
+
+template <class T>
+static uint256 QOPTxWideHashUncached(const T& tx, const PrecomputedTransactionData& t);
+
+/** Spec 4: the transaction-wide message. No input index, no leaf hash, no spend type; commits to every annex. */
+template <class T>
+static bool QOPTxWideHash(const T& tx, const PrecomputedTransactionData& t, uint256& out)
+{
+    if (!t.m_bip341_taproot_ready || !t.m_spent_outputs_ready || t.m_spent_outputs.size() != tx.vin.size()) return false;
+    // The message is the same for every input, so a CTransaction (immutable) computes it once; without the cache a
+    // transaction with n leads would rehash every annex n times. Mutable transactions (signing) recompute each time.
+    if constexpr (std::is_same_v<T, CTransaction>) {
+        QOPTxState& st = t.m_qop;
+        LOCK(st.m);
+        if (!st.txwide_ready) {
+            st.txwide = QOPTxWideHashUncached(tx, t);
+            st.txwide_ready = true;
+        }
+        out = st.txwide;
+    } else {
+        out = QOPTxWideHashUncached(tx, t);
+    }
+    return true;
+}
+
+template <class T>
+static uint256 QOPTxWideHashUncached(const T& tx, const PrecomputedTransactionData& t)
+{
+    CSHA256 ah;
+    for (size_t i = 0; i < tx.vin.size(); i++) {
+        const auto& w = tx.vin[i].scriptWitness.stack;
+        if (QOPIsV1V3Program(t.m_spent_outputs[i].scriptPubKey) && w.size() >= 2 && !w.back().empty() && w.back()[0] == ANNEX_TAG) {
+            const uint256 a = (HashWriter{} << w.back()).GetSHA256();
+            const unsigned char one = 1;
+            ah.Write(&one, 1).Write(a.begin(), 32);
+        } else {
+            const unsigned char zero = 0;
+            ah.Write(&zero, 1);
+        }
+    }
+    unsigned char sha_annexes[32];
+    ah.Finalize(sha_annexes);
+    HashWriter ss{TaggedHash("QOP/txwide")};
+    ss << tx.version << tx.nLockTime << t.m_prevouts_single_hash << t.m_spent_amounts_single_hash << t.m_spent_scripts_single_hash
+       << t.m_sequences_single_hash << t.m_outputs_single_hash;
+    ss.write(std::as_bytes(std::span<const unsigned char>(sha_annexes, 32)));
+    return ss.GetSHA256();
+}
+
+/** A signature of exactly `base` bytes uses SIGHASH_DEFAULT; one extra byte is the hash type, which must not be 0x00. */
+static bool QOPSplitHashType(std::span<const unsigned char>& sig, size_t base, uint8_t& hash_type)
+{
+    if (sig.size() == base) { hash_type = SIGHASH_DEFAULT; return true; }
+    if (sig.size() == base + 1 && sig.back() != SIGHASH_DEFAULT) { hash_type = sig.back(); sig = sig.first(base); return true; }
+    return false;
+}
+
+/** Spec 3.2: recover K from (ps, m, sig266). Exactly 2040 chain steps when the digit sum holds. */
+static bool QOPRecoverKey(const unsigned char ps[16], const unsigned char m[32], std::span<const unsigned char> sig, unsigned char out_key[32])
+{
+    if (sig.size() != QOP_W_SIG_SIZE) return false;
+    HashWriter dh{TaggedHash("QOP/digits")};
+    dh.write(std::as_bytes(std::span<const unsigned char>(ps, 16)));
+    dh.write(std::as_bytes(sig.first(8)));                                        // rho
+    dh.write(std::as_bytes(std::span<const unsigned char>(m, 32)));
+    dh.write(std::as_bytes(sig.subspan(8, 2)));                                   // ctr
+    const uint256 d = dh.GetSHA256();
+    int sum = 0;
+    for (int i = 0; i < 16; i++) sum += d.data()[i];
+    if (sum != 2040) return false;
+    unsigned char tips[16 * 16];
+    unsigned char buf[16 + 4 + 16], h[32];
+    std::memcpy(buf, ps, 16);
+    for (int i = 0; i < 16; i++) {
+        unsigned char* t = tips + 16 * i;
+        std::memcpy(t, sig.data() + 10 + 16 * i, 16);
+        buf[16] = (unsigned char)(i >> 8); buf[17] = (unsigned char)i;
+        for (int j = d.data()[i]; j < 255; j++) {
+            buf[18] = (unsigned char)(j >> 8); buf[19] = (unsigned char)j;
+            std::memcpy(buf + 20, t, 16);
+            CSHA256().Write(buf, sizeof(buf)).Finalize(h);
+            std::memcpy(t, h, 16);
+        }
+    }
+    HashWriter sh{TaggedHash("QOP/salt")};
+    sh.write(std::as_bytes(std::span<const unsigned char>(ps, 16)));
+    sh.write(std::as_bytes(std::span<const unsigned char>(tips, sizeof(tips))));
+    const uint256 salt = sh.GetSHA256();
+    if (!std::equal(salt.begin(), salt.begin() + 8, sig.begin())) return false;
+    HashWriter kh{TaggedHash("QOP/key")};
+    kh.write(std::as_bytes(std::span<const unsigned char>(ps, 16)));
+    kh.write(std::as_bytes(std::span<const unsigned char>(tips, sizeof(tips))));
+    const uint256 key = kh.GetSHA256();
+    std::memcpy(out_key, key.begin(), 32);
+    return true;
+}
+
+template <class T>
+bool GenericTransactionSignatureChecker<T>::QOPMessage(std::span<const unsigned char>& sig, size_t base, SigVersion sigversion, ScriptExecutionData& execdata, uint256& m) const
+{
+    // Spec 3.1, 3.2 (sigversion TAPROOT: key-path message or, for 0x04, the transaction-wide one) and qop-scripts.md section 1
+    // (TAPSCRIPT: BIP 342 message, no 0x04).
+    uint8_t hash_type;
+    if (!QOPSplitHashType(sig, base, hash_type)) return false;
+    if (!this->txdata) return HandleMissingData(m_mdb);
+    if (hash_type == QOP_SIGHASH_TXWIDE) {
+        if (sigversion != SigVersion::TAPROOT) return false;
+        return QOPTxWideHash(*txTo, *this->txdata, m);
+    }
+    return SignatureHashSchnorr(m, execdata, *txTo, nIn, hash_type, sigversion, *this->txdata, m_mdb);
+}
+
+/** Spec 3.1: recover P from a 64-byte signature body. e = TaggedHash("QOP/challenge", R_x || ser(control) || m);
+ *  P = e^-1 (s G - R). */
+static bool QOPRecoverE(std::span<const unsigned char> sig, std::span<const unsigned char> control, const uint256& m, unsigned char out_pk[33])
+{
+    if (sig.size() != 64) return false;
+    HashWriter eh{TaggedHash("QOP/challenge")};
+    eh.write(std::as_bytes(sig.first(32)));
+    eh << std::vector<unsigned char>(control.begin(), control.end());          // ser(control): compact size || bytes
+    eh.write(std::as_bytes(std::span<const unsigned char>(m.begin(), 32)));
+    const uint256 e = eh.GetSHA256();
+    secp256k1_pubkey pk;
+    if (!secp256k1_schnorrsig_recover(secp256k1_context_static, &pk, sig.data(), e.begin())) return false;
+    size_t len = 33;
+    return secp256k1_ec_pubkey_serialize(secp256k1_context_static, out_pk, &len, &pk, SECP256K1_EC_COMPRESSED) == 1;
+}
+
+
+template <class T>
+bool GenericTransactionSignatureChecker<T>::QOPRecord(QOPRecordKind kind, std::span<const unsigned char> program) const
+{
+    if (!this->txdata) return false;
+    QOPTxState& st = this->txdata->m_qop;
+    LOCK(st.m);
+    (kind == QOPRecordKind::FACT ? st.facts : kind == QOPRecordKind::OPEN_FACT ? st.open_facts : st.followers).push_back(QOPTxState::Entry{(uint32_t)nIn, std::vector<unsigned char>(program.begin(), program.end())});
+    return true;
+}
+
+template <class T>
+bool GenericTransactionSignatureChecker<T>::QOPRecordDated(std::span<const unsigned char> program, uint64_t day, bool lead) const
+{
+    if (!this->txdata) return false;
+    QOPTxState& st = this->txdata->m_qop;
+    LOCK(st.m);
+    st.dated.push_back(QOPTxState::Dated{(uint32_t)nIn, std::vector<unsigned char>(program.begin(), program.end()), day, lead});
+    return true;
+}
+
+bool QOPHasDated(const PrecomputedTransactionData& txdata)
+{
+    QOPTxState& st = txdata.m_qop;
+    LOCK(st.m);
+    return !st.dated.empty();
+}
+
+bool QOPDatedUnconfirmed(const PrecomputedTransactionData& txdata)
+{
+    constexpr uint32_t UNCONFIRMED{0x7FFFFFFF};   // MEMPOOL_HEIGHT of coins.h
+    QOPTxState& st = txdata.m_qop;
+    LOCK(st.m);
+    const auto unconfirmed = [&](uint32_t in) { return in < st.coin_heights.size() && st.coin_heights[in] == UNCONFIRMED; };
+    for (const auto& d : st.dated) {
+        if (unconfirmed(d.in)) return true;
+        if (!d.lead) continue;
+        for (const auto& f : st.followers) {
+            if (f.program == d.program && f.in > d.in && unconfirmed(f.in)) return true;
+        }
+    }
+    return false;
+}
+
+QOPDatedResult QOPDatedRuleOK(const PrecomputedTransactionData& txdata, int64_t b0, int64_t spend_height)
+{
+    // Spec 5: the spend is at height b0 + 144 t or above, and the coin of each dated input and of each follower of a dated lead
+    // was created at b0 + 144 t - QOP_DATED_MATURITY or below. The unconfirmed-parent marker is 0x7FFFFFFF (MEMPOOL_HEIGHT of
+    // coins.h), which counts as the height of the spend.
+    constexpr uint32_t UNCONFIRMED{0x7FFFFFFF};
+    QOPTxState& st = txdata.m_qop;
+    LOCK(st.m);
+    if (st.dated.empty()) return QOPDatedResult::OK;
+    const auto height_of = [&](uint32_t in) -> int64_t {
+        // Without coin heights (a caller that never supplied them) the rule cannot be applied; treat the coin as too new
+        if (in >= st.coin_heights.size()) return std::numeric_limits<int64_t>::max();
+        return st.coin_heights[in] == UNCONFIRMED ? spend_height : (int64_t)st.coin_heights[in];
+    };
+    // The order the checks ran in is not fixed in a block, so the early rule is settled over every dated input first
+    for (const auto& d : st.dated) {
+        if (spend_height < b0 + QOP_BLOCKS_PER_DAY * (int64_t)d.day) return QOPDatedResult::EARLY;
+    }
+    for (const auto& d : st.dated) {
+        const int64_t newest = b0 + QOP_BLOCKS_PER_DAY * (int64_t)d.day - QOP_DATED_MATURITY;
+        if (height_of(d.in) > newest) return QOPDatedResult::HORIZON;
+        if (!d.lead) continue;
+        for (const auto& f : st.followers) {
+            if (f.program == d.program && f.in > d.in && height_of(f.in) > newest) return QOPDatedResult::HORIZON;
+        }
+    }
+    return QOPDatedResult::OK;
+}
+
+bool QOPTxRuleOK(const PrecomputedTransactionData& txdata)
+{
+    // Spec 5: at most one fact (E or W) per program; every follower's program has a fact, open facts included, at a
+    // lower input index. Sorted by program, so the rule costs O(n log n) however the inputs are arranged.
+    QOPTxState& st = txdata.m_qop;
+    LOCK(st.m);
+    std::vector<const QOPTxState::Entry*> facts, all;
+    facts.reserve(st.facts.size());
+    all.reserve(st.facts.size() + st.open_facts.size());
+    for (const auto& x : st.facts) facts.push_back(&x);
+    const auto by_program = [](const QOPTxState::Entry* a, const QOPTxState::Entry* b) { return a->program < b->program; };
+    std::sort(facts.begin(), facts.end(), by_program);
+    for (size_t a = 1; a < facts.size(); a++) {
+        if (facts[a - 1]->program == facts[a]->program) return false;
+    }
+    if (st.followers.empty()) return true;
+    // Per program, the lowest input index of any fact of either kind
+    for (const auto& x : st.facts) all.push_back(&x);
+    for (const auto& x : st.open_facts) all.push_back(&x);
+    std::sort(all.begin(), all.end(), [&](const QOPTxState::Entry* a, const QOPTxState::Entry* b) {
+        return a->program != b->program ? a->program < b->program : a->in < b->in;
+    });
+    for (const auto& f : st.followers) {
+        const auto it = std::lower_bound(all.begin(), all.end(), &f, by_program);
+        if (it == all.end() || (*it)->program != f.program || (*it)->in >= f.in) return false;
+    }
+    return true;
+}
+
 template class GenericTransactionSignatureChecker<CTransaction>;
 template class GenericTransactionSignatureChecker<CMutableTransaction>;
 
@@ -1997,6 +2411,134 @@ static bool VerifyWitnessProgram(const CScriptWitness& witness, int witversion, 
             }
             return set_success(serror);
         }
+    } else if (witversion == 3 && program.size() == 32 && !is_p2sh) {
+        // QOP (spec section 2). Before activation the program is anyone-can-spend, as Taproot's was; returning
+        // success here (not the unknown-version rule) keeps script results monotonic in the flags.
+        if (!(flags & SCRIPT_VERIFY_QOP)) return set_success(serror);
+        if (stack.size() >= 2 && !stack.back().empty() && stack.back()[0] == ANNEX_TAG) {
+            const valtype& annex = SpanPopBack(stack);
+            execdata.m_annex_hash = (HashWriter{} << annex).GetSHA256();
+            execdata.m_annex_present = true;
+        } else {
+            execdata.m_annex_present = false;
+        }
+        execdata.m_annex_init = true;
+        if (stack.size() == 1 && stack[0].size() == 1 && stack[0][0] == QOP_SIGHASH_TXWIDE) {
+            // Follower (spec 5): decided by QOPTxRuleOK once every input has passed
+            if (!checker.QOPRecord(QOPRecordKind::FOLLOWER, program)) return set_error(serror, SCRIPT_ERR_QOP_STACK);
+            return set_success(serror);
+        }
+        if (stack.size() < 2) return set_error(serror, SCRIPT_ERR_QOP_STACK);
+        const valtype& control = SpanPopBack(stack);
+        if (control.size() < 1 || (control[0] & 1) != 1) return set_error(serror, SCRIPT_ERR_QOP_CONTROL);
+        const uint8_t leafver = control[0] & TAPROOT_LEAF_MASK;
+        // E: 33 bytes (pair form) or 17 + 32 d with d <= 127 (tree form); every other version: 1 + 32 depth, depth <= 128
+        const bool e_len_ok = control.size() == 33 || (control.size() >= 17 && (control.size() - 17) % 32 == 0 && (control.size() - 17) / 32 <= 127);
+        const bool other_len_ok = control.size() <= 1 + 32 * 128 && (control.size() - 1) % 32 == 0;
+        if (!(leafver == QOP_LEAF_E ? e_len_ok : other_len_ok)) return set_error(serror, SCRIPT_ERR_QOP_CONTROL);
+        // Walk the 32-byte nodes in `nodes` from `leaf` and compare with the program
+        auto commits = [&](const uint256& leaf, std::span<const unsigned char> nodes) {
+            uint256 k = leaf;
+            for (size_t o = 0; o < nodes.size(); o += 32) {
+                k = ComputeTapbranchHash(std::span<const unsigned char>(k.begin(), 32), nodes.subspan(o, 32));
+            }
+            return std::equal(k.begin(), k.end(), program.begin());
+        };
+        const std::span<const unsigned char> ctrl_nodes{control.data() + 1, control.size() - 1};
+        if (leafver == QOP_LEAF_E) {
+            // Spec 3.1
+            if (stack.size() != 1) return set_error(serror, SCRIPT_ERR_QOP_STACK);
+            std::span<const unsigned char> body{stack[0]};
+            uint256 m;
+            if (!checker.QOPMessage(body, 64, SigVersion::TAPROOT, execdata, m)) return set_error(serror, SCRIPT_ERR_QOP_E_SIG);
+            // Gate: c~ is the control block with kappa replaced by g = H_QOP/gate(kappa)[0:16]; the leaf holds P || g
+            unsigned char content[49];
+            QOPGate(std::span<const unsigned char>(control.data() + 1, 16), content + 33);
+            valtype ctilde(control);
+            std::copy(content + 33, content + 49, ctilde.begin() + 1);
+            uint256 pair_node;
+            std::span<const unsigned char> e_nodes{control.data() + 17, control.size() - 17};
+            if (control.size() == 33) {
+                pair_node = QOPSib(std::span<const unsigned char>(control.data() + 17, 16));
+                e_nodes = std::span<const unsigned char>(pair_node.begin(), 32);
+            }
+            // The cache entry commits to the whole control block, kappa included
+            const uint256 digest = QOPCacheDigest(QOP_CACHE_KIND_E, m, program, {stack[0], control});
+            if (!checker.QOPCacheHit(digest)) {
+                if (!QOPRecoverE(body, ctilde, m, content)) return set_error(serror, SCRIPT_ERR_QOP_E_SIG);
+                if (!commits(ComputeTapleafHash(leafver, std::span<const unsigned char>(content, 49)), e_nodes)) return set_error(serror, SCRIPT_ERR_WITNESS_PROGRAM_MISMATCH);
+                checker.QOPCacheStore(digest);
+            }
+            if (stack[0].size() == 65 && stack[0].back() == QOP_SIGHASH_TXWIDE && !checker.QOPRecord(QOPRecordKind::FACT, program)) return set_error(serror, SCRIPT_ERR_QOP_STACK);
+            return set_success(serror);
+        }
+        if (leafver == QOP_LEAF_W) {
+            // Spec 3.2. Tree form [sig, be32(j) || N_1..N_h]; dated form (3.2.1) [sig, dpath, esig, epath, csig, path]. There is no single form.
+            const bool dated = stack.size() == QOP_DATED_STACK_ITEMS;
+            if (stack.size() != 2 && !dated) return set_error(serror, SCRIPT_ERR_QOP_STACK);
+            if (control.size() < 33) return set_error(serror, SCRIPT_ERR_QOP_CONTROL);
+            const bool tree = stack.size() == 2;
+            size_t h = 0;
+            uint32_t j = 0;
+            if (tree) {
+                if (!QOPParsePath(stack[1], h, j)) return set_error(serror, SCRIPT_ERR_QOP_STACK);
+            }
+            const std::span<const unsigned char> sibs(control.data() + 1, control.size() - 1);
+            const uint256 pt = QOPSeed(sibs, {});
+            const uint256 ps = tree ? QOPSeed(sibs, std::span<const unsigned char>(stack[1].data(), 4)) : pt;
+            uint64_t day = 0;
+            std::span<const unsigned char> body{stack[0]};
+            uint256 m;
+            if (!checker.QOPMessage(body, QOP_W_SIG_SIZE, SigVersion::TAPROOT, execdata, m)) return set_error(serror, SCRIPT_ERR_QOP_W_SIG);
+            const std::span<const unsigned char> path_item = tree ? std::span<const unsigned char>(stack[1]) : std::span<const unsigned char>();
+            if (dated) {
+                // The day is read from the two indices the witness carries, with or without a cache hit: the dated-spend
+                // rule needs it either way. A malformed path or index fails the leaf whichever way the cache answers.
+                if (stack[1].size() != QOP_DATED_PATH_SIZE || stack[3].size() != QOP_DATED_PATH_SIZE) return set_error(serror, SCRIPT_ERR_QOP_STACK);
+                const uint32_t di = ReadBE32(stack[1].data()), de = ReadBE32(stack[3].data());
+                if ((di >> QOP_DATED_HEIGHT) != 0 || (de >> QOP_DATED_HEIGHT) != 0) return set_error(serror, SCRIPT_ERR_QOP_STACK);
+                day = ((uint64_t)de << QOP_DATED_HEIGHT) | di;
+            }
+            const uint256 digest = dated ? QOPCacheDigest(QOP_CACHE_KIND_W_DATED, m, program, {stack[0], stack[1], stack[2], stack[3], stack[4], stack[5], control})
+                                         : QOPCacheDigest(QOP_CACHE_KIND_W_TREE, m, program, {stack[0], path_item, control});
+            if (!checker.QOPCacheHit(digest)) {
+                unsigned char key[32];
+                uint256 content;
+                if (dated) {
+                    if (!QOPDatedContent(sibs, pt.begin(), body, stack, m, content, day)) return set_error(serror, SCRIPT_ERR_QOP_W_SIG);
+                } else if (!QOPRecoverKey(ps.begin(), m.begin(), body, key)) {
+                    return set_error(serror, SCRIPT_ERR_QOP_W_SIG);
+                } else {
+                    content = QOPTreeContent(pt.begin(), stack[1], h, j, key);
+                }
+                // A W leaf enters the tree through H_QOP/sib of the first 16 bytes of its leaf hash (spec 2 step 5)
+                const uint256 wleaf = ComputeTapleafHash(leafver, std::span<const unsigned char>(content.begin(), 32));
+                if (!commits(QOPSib(std::span<const unsigned char>(wleaf.begin(), 16)), ctrl_nodes)) return set_error(serror, SCRIPT_ERR_WITNESS_PROGRAM_MISMATCH);
+                checker.QOPCacheStore(digest);
+            }
+            const bool lead = stack[0].size() == QOP_W_SIG_SIZE + 1 && stack[0].back() == QOP_SIGHASH_TXWIDE;
+            if (lead && !checker.QOPRecord(QOPRecordKind::FACT, program)) return set_error(serror, SCRIPT_ERR_QOP_STACK);
+            if (dated && !checker.QOPRecordDated(program, day, lead)) return set_error(serror, SCRIPT_ERR_QOP_STACK);
+            return set_success(serror);
+        }
+        // Tapscript (spec 3.3) and unknown leaf versions: the leaf content is the last remaining item
+        const valtype& script = SpanPopBack(stack);
+        execdata.m_tapleaf_hash = ComputeTapleafHash(leafver, script);
+        if (!commits(execdata.m_tapleaf_hash, ctrl_nodes)) return set_error(serror, SCRIPT_ERR_WITNESS_PROGRAM_MISMATCH);
+        execdata.m_tapleaf_hash_init = true;
+        if (leafver == TAPROOT_LEAF_TAPSCRIPT) {
+            exec_script = CScript(script.begin(), script.end());
+            execdata.m_validation_weight_left = ::GetSerializeSize(witness.stack) + VALIDATION_WEIGHT_OFFSET;
+            execdata.m_validation_weight_left_init = true;
+            return ExecuteWitnessScript(stack, exec_script, flags, SigVersion::TAPSCRIPT, checker, execdata, serror);
+        }
+        if (flags & SCRIPT_VERIFY_DISCOURAGE_UPGRADABLE_TAPROOT_VERSION) {
+            return set_error(serror, SCRIPT_ERR_DISCOURAGE_UPGRADABLE_TAPROOT_VERSION);
+        }
+        // Unknown leaf version: an open fact for this program, recorded now that the whole input has succeeded (spec 5)
+        // (A checker without transaction data cannot apply section 5 at all, and a follower fails there.)
+        checker.QOPRecord(QOPRecordKind::OPEN_FACT, program);
+        return set_success(serror);
     } else if (!is_p2sh && CScript::IsPayToAnchor(witversion, program)) {
         return true;
     } else {
@@ -2200,6 +2742,7 @@ const std::map<std::string, script_verify_flag_name>& ScriptFlagNamesToEnum()
         FLAG_NAME(DISCOURAGE_UPGRADABLE_PUBKEYTYPE),
         FLAG_NAME(DISCOURAGE_OP_SUCCESS),
         FLAG_NAME(DISCOURAGE_UPGRADABLE_TAPROOT_VERSION),
+        FLAG_NAME(QOP),
     };
 #undef FLAG_NAME
     return g_names_to_enum;

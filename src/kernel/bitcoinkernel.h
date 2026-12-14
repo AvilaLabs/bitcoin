@@ -532,13 +532,17 @@ typedef uint32_t btck_ScriptVerificationFlags;
 #define btck_ScriptVerificationFlags_CHECKSEQUENCEVERIFY ((btck_ScriptVerificationFlags)(1U << 10)) //!< enable CHECKSEQUENCEVERIFY (BIP112)
 #define btck_ScriptVerificationFlags_WITNESS ((btck_ScriptVerificationFlags)(1U << 11))             //!< enable WITNESS (BIP141)
 #define btck_ScriptVerificationFlags_TAPROOT ((btck_ScriptVerificationFlags)(1U << 17))             //!< enable TAPROOT (BIPs 341 & 342)
+#define btck_ScriptVerificationFlags_QOP ((btck_ScriptVerificationFlags)(1U << 21))                 //!< enable QOP (witness version 3, bip/qop.md)
+#define btck_ScriptVerificationFlags_QOP_SCRIPTS ((btck_ScriptVerificationFlags)(1U << 22))         //!< enable OP_CHECKSIGQOP in version 3 tapscript (bip/qop-scripts.md); only together with QOP
 #define btck_ScriptVerificationFlags_ALL ((btck_ScriptVerificationFlags)(btck_ScriptVerificationFlags_P2SH |                \
                                                                          btck_ScriptVerificationFlags_DERSIG |              \
                                                                          btck_ScriptVerificationFlags_NULLDUMMY |           \
                                                                          btck_ScriptVerificationFlags_CHECKLOCKTIMEVERIFY | \
                                                                          btck_ScriptVerificationFlags_CHECKSEQUENCEVERIFY | \
                                                                          btck_ScriptVerificationFlags_WITNESS |             \
-                                                                         btck_ScriptVerificationFlags_TAPROOT))
+                                                                         btck_ScriptVerificationFlags_TAPROOT |             \
+                                                                         btck_ScriptVerificationFlags_QOP |                 \
+                                                                         btck_ScriptVerificationFlags_QOP_SCRIPTS))
 
 typedef uint8_t btck_ChainType;
 #define btck_ChainType_MAINNET ((btck_ChainType)(0))
@@ -771,7 +775,12 @@ BITCOINKERNEL_API btck_ScriptPubkey* BITCOINKERNEL_WARN_UNUSED_RESULT btck_scrip
  * under the constraints specified by flags. If the
  * `btck_ScriptVerificationFlags_WITNESS` flag is set in the flags bitfield, the
  * amount parameter is used. If the taproot flag is set, the precomputed data
- * must contain the spent outputs.
+ * must contain the spent outputs, and so it must if the QOP flag is set.
+ *
+ * With the QOP flag, a follower input (witness version 3, a single 0x04 item) passes
+ * here on its own. It is valid only together with its lead: the caller must apply
+ * the transaction rule of qop.md section 5 (every follower has a fact at a lower
+ * input index, at most one E or W fact per program) once every input has passed.
  *
  * @param[in] script_pubkey      Non-null, script pubkey to be spent.
  * @param[in] amount             Amount of the script pubkey's associated output. May be zero if

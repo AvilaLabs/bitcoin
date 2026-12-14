@@ -300,6 +300,17 @@ static bool IsCurrentForFeeEstimation(Chainstate& active_chainstate) EXCLUSIVE_L
     return true;
 }
 
+/** Whether any input carries a witness shaped like the dated form of W: six items and a control block (an annex may follow). */
+static bool QOPMayHaveDated(const CTransaction& tx)
+{
+    for (const auto& in : tx.vin) {
+        size_t n = in.scriptWitness.stack.size();
+        if (n >= 2 && !in.scriptWitness.stack.back().empty() && in.scriptWitness.stack.back()[0] == ANNEX_TAG) --n;
+        if (n == QOP_DATED_STACK_ITEMS + 1) return true;
+    }
+    return false;
+}
+
 void Chainstate::MaybeUpdateMempoolForReorg(
     DisconnectedBlockTransactions& disconnectpool,
     bool fAddToMempool)
@@ -355,6 +366,18 @@ void Chainstate::MaybeUpdateMempoolForReorg(
 
         // The transaction must be final.
         if (!CheckFinalTxAtTip(*Assert(m_chain.Tip()), tx)) return true;
+
+        // A dated spend (spec 3.2.1) is held to its horizon against the coins' new heights; a parent the reorg returned to the
+        // mempool is unconfirmed again, which policy refuses too. Only transactions with the six-item W witness are rechecked.
+        if (QOPMayHaveDated(tx)) {
+            CCoinsViewMemPool view_mempool{&CoinsTip(), *m_mempool};
+            CCoinsViewCache view{&view_mempool};
+            PrecomputedTransactionData txdata;
+            TxValidationState dated_state;
+            if (!CheckInputScripts(tx, dated_state, view, GetBlockScriptFlags(*m_chain.Tip(), m_chainman), false, false, txdata, m_chainman.m_validation_cache)) return true;
+            if (QOPDatedUnconfirmed(txdata)) return true;
+            if (QOPDatedRuleOK(txdata, m_chainman.GetConsensus().QOPHeight, m_chain.Height() + 1) != QOPDatedResult::OK) return true;
+        }
 
         const LockPoints& lp = it->GetLockPoints();
         // CheckSequenceLocksAtTip checks if the transaction will be final in the next block to be
@@ -895,6 +918,15 @@ bool MemPoolAccept::PreChecks(ATMPArgs& args, Workspace& ws)
         if (state.IsInvalid()) {
             return false;
         }
+        // QOP: witness version 3 spends are standard only once the next block enforces QOP
+        if (!DeploymentActiveAfter(m_active_chainstate.m_chain.Tip(), m_active_chainstate.m_chainman, Consensus::DEPLOYMENT_QOP)) {
+            for (const auto& txin : tx.vin) {
+                const CScript& spk = m_view.AccessCoin(txin.prevout).out.scriptPubKey;
+                if (spk.size() == 34 && spk[0] == OP_3 && spk[1] == 32) {
+                    return state.Invalid(TxValidationResult::TX_INPUTS_NOT_STANDARD, "qop-not-active");
+                }
+            }
+        }
     }
 
     // Check for non-standard witnesses.
@@ -1144,6 +1176,17 @@ bool MemPoolAccept::PolicyScriptChecks(Workspace& ws)
                     state.GetRejectReason(), state.GetDebugMessage());
         }
         return false; // state filled in by CheckInputScripts
+    }
+
+    // Dated spends (spec 5), policy: every coin the dated input and its followers spend must be confirmed, since the block
+    // that confirms a parent may lie above the horizon less QOP_DATED_MATURITY and would then invalidate the child
+    if (QOPDatedUnconfirmed(ws.m_precomputed_txdata)) {
+        return state.Invalid(TxValidationResult::TX_NOT_STANDARD, "qop-dated-unconfirmed");
+    }
+    switch (QOPDatedRuleOK(ws.m_precomputed_txdata, m_active_chainstate.m_chainman.GetConsensus().QOPHeight, m_active_chainstate.m_chain.Height() + 1)) {
+    case QOPDatedResult::OK: break;
+    case QOPDatedResult::EARLY: return state.Invalid(TxValidationResult::TX_CONSENSUS, "qop-dated-early");
+    case QOPDatedResult::HORIZON: return state.Invalid(TxValidationResult::TX_CONSENSUS, "qop-dated-horizon");
     }
 
     return true;
@@ -2095,6 +2138,14 @@ bool CheckInputScripts(const CTransaction& tx, TxValidationState& state,
         txdata.Init(tx, std::move(spent_outputs));
     }
     assert(txdata.m_spent_outputs.size() == tx.vin.size());
+    txdata.m_qop.Clear();   // QOP facts and followers are collected afresh on every pass
+    if (flags & SCRIPT_VERIFY_QOP) {
+        // Creation heights of the spent coins, for the dated-spend rule (QOPDatedRuleOK). They are read here, before any block
+        // connection spends the coins from the view.
+        LOCK(txdata.m_qop.m);
+        txdata.m_qop.coin_heights.reserve(tx.vin.size());
+        for (const auto& txin : tx.vin) txdata.m_qop.coin_heights.push_back(inputs.AccessCoin(txin.prevout).nHeight);
+    }
 
     for (unsigned int i = 0; i < tx.vin.size(); i++) {
 
@@ -2123,7 +2174,14 @@ bool CheckInputScripts(const CTransaction& tx, TxValidationState& state,
         }
     }
 
-    if (cacheFullScriptStore && !pvChecks) {
+    // QOP facts-and-followers rule (spec 5), once every input has passed. Queued checks: see ConnectBlock.
+    if (!pvChecks && !QOPTxRuleOK(txdata)) {
+        return state.Invalid(TxValidationResult::TX_CONSENSUS, "qop-follower-rule");
+    }
+
+    // A transaction with a dated spend stays out of the cache: its result also depends on the heights of the coins it spends
+    // and of the block, and the cache keys on the witness hash and flags alone.
+    if (cacheFullScriptStore && !pvChecks && !QOPHasDated(txdata)) {
         // We executed all of the provided scripts, and were told to
         // cache the result. Do so now.
         validation_cache.m_script_execution_cache.insert(hashCacheEntry);
@@ -2282,6 +2340,11 @@ script_verify_flags GetBlockScriptFlags(const CBlockIndex& block_index, const Ch
     // Enforce BIP147 NULLDUMMY (activated simultaneously with segwit)
     if (DeploymentActiveAt(block_index, chainman, Consensus::DEPLOYMENT_SEGWIT)) {
         flags |= SCRIPT_VERIFY_NULLDUMMY;
+    }
+
+    // QOP (witness version 3)
+    if (DeploymentActiveAt(block_index, chainman, Consensus::DEPLOYMENT_QOP)) {
+        flags |= SCRIPT_VERIFY_QOP;
     }
 
     return flags;
@@ -2614,6 +2677,13 @@ bool Chainstate::ConnectBlock(const CBlock& block, BlockValidationState& state, 
         auto parallel_result = control->Complete();
         if (parallel_result.has_value() && state.IsValid()) {
             state.Invalid(BlockValidationResult::BLOCK_CONSENSUS, strprintf("block-script-verify-flag-failed (%s)", ScriptErrorString(parallel_result->first)), parallel_result->second);
+        }
+    }
+    // QOP facts-and-followers rule (spec 5) for transactions whose input checks ran in the queue
+    for (size_t i = 0; i < block.vtx.size() && state.IsValid(); i++) {
+        if (!QOPTxRuleOK(txsdata[i])) state.Invalid(BlockValidationResult::BLOCK_CONSENSUS, "qop-follower-rule");
+        else if (const auto dated = QOPDatedRuleOK(txsdata[i], params.GetConsensus().QOPHeight, pindex->nHeight); dated != QOPDatedResult::OK) {
+            state.Invalid(BlockValidationResult::BLOCK_CONSENSUS, dated == QOPDatedResult::EARLY ? "qop-dated-early" : "qop-dated-horizon");
         }
     }
     if (!state.IsValid()) {

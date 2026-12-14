@@ -84,6 +84,12 @@ typedef enum ScriptError_t
     SCRIPT_ERR_OP_CODESEPARATOR,
     SCRIPT_ERR_SIG_FINDANDDELETE,
 
+    /* QOP (witness version 3) */
+    SCRIPT_ERR_QOP_STACK,
+    SCRIPT_ERR_QOP_CONTROL,
+    SCRIPT_ERR_QOP_E_SIG,
+    SCRIPT_ERR_QOP_W_SIG,
+
     SCRIPT_ERR_ERROR_COUNT
 } ScriptError;
 

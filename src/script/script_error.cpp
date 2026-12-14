@@ -117,6 +117,14 @@ std::string ScriptErrorString(const ScriptError serror)
             return "Using OP_CODESEPARATOR in non-witness script";
         case SCRIPT_ERR_SIG_FINDANDDELETE:
             return "Signature is found in scriptCode";
+        case SCRIPT_ERR_QOP_STACK:
+            return "QOP witness stack has the wrong shape";
+        case SCRIPT_ERR_QOP_CONTROL:
+            return "QOP control block invalid";
+        case SCRIPT_ERR_QOP_E_SIG:
+            return "QOP Schnorr key recovery failed";
+        case SCRIPT_ERR_QOP_W_SIG:
+            return "QOP one-time signature invalid";
         case SCRIPT_ERR_SCRIPTNUM:
             return "Script number overflowed or is non-minimally encoded";
         case SCRIPT_ERR_UNKNOWN_ERROR:

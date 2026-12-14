@@ -12,6 +12,7 @@
 #include <script/script.h>
 #include <script/script_error.h>
 #include <script/verify_flags.h>
+#include <sync.h>
 #include <uint256.h>
 
 #include <cstddef>
@@ -146,6 +147,9 @@ enum class script_verify_flag_name : uint8_t {
     // Making unknown public key versions (in BIP 342 scripts) non-standard
     SCRIPT_VERIFY_DISCOURAGE_UPGRADABLE_PUBKEYTYPE,
 
+    // QOP: witness version 3, 32-byte programs
+    SCRIPT_VERIFY_QOP,
+
     // Constants to point to the highest flag in use. Add new flags above this line.
     //
     SCRIPT_VERIFY_END_MARKER
@@ -161,8 +165,38 @@ inline constexpr script_verify_flags::value_type MAX_SCRIPT_VERIFY_FLAGS = ((scr
 
 bool CheckSignatureEncoding(const std::vector<unsigned char> &vchSig, script_verify_flags flags, ScriptError* serror);
 
+/** What an input records for its spent program (spec 5): a fact (E or W check with hash type 0x04), an open fact (a
+ *  successful spend through an unknown leaf version) or a follower. */
+enum class QOPRecordKind : uint8_t { FACT, OPEN_FACT, FOLLOWER };
+
+/** QOP facts, open facts and followers of one transaction, keyed by the spent program.
+ *  Filled during script checks, possibly from several threads; checked by QOPTxRuleOK once every input has passed. */
+struct QOPTxState
+{
+    struct Entry { uint32_t in; std::vector<unsigned char> program; };
+    mutable Mutex m;
+    std::vector<Entry> facts GUARDED_BY(m), open_facts GUARDED_BY(m), followers GUARDED_BY(m);
+    //! Dated W spends (spec 3.2.1): the input, its program, the day t = e * 2^14 + i, and whether the spend is a 0x04 lead.
+    struct Dated { uint32_t in; std::vector<unsigned char> program; uint64_t day; bool lead; };
+    std::vector<Dated> dated GUARDED_BY(m);
+    //! Creation height of each spent coin, as the coins view gave it (MEMPOOL_HEIGHT for an unconfirmed parent). Filled by
+    //! CheckInputScripts; read by QOPDatedRuleOK.
+    std::vector<uint32_t> coin_heights GUARDED_BY(m);
+    //! Transaction-wide message (spec 4), computed once per transaction by CTransaction checkers.
+    bool txwide_ready GUARDED_BY(m){false};
+    uint256 txwide GUARDED_BY(m);
+    QOPTxState() = default;
+    // Copies start empty: a copy of the precomputed data is a fresh transaction state.
+    QOPTxState(const QOPTxState&) {}
+    QOPTxState& operator=(const QOPTxState&) { return *this; }
+    void Clear() { LOCK(m); facts.clear(); open_facts.clear(); followers.clear(); dated.clear(); coin_heights.clear(); txwide_ready = false; }
+};
+
 struct PrecomputedTransactionData
 {
+    //! QOP facts and followers (spec section 5)
+    mutable QOPTxState m_qop;
+
     // BIP341 precomputed data.
     // These are single-SHA256, see https://github.com/bitcoin/bips/blob/master/bip-0341.mediawiki#cite_note-16.
     uint256 m_prevouts_single_hash;
@@ -227,6 +261,7 @@ struct ScriptExecutionData
 
     //! Whether m_validation_weight_left is initialized.
     bool m_validation_weight_left_init = false;
+
     //! How much validation weight is left (decremented for every successful non-empty signature check).
     int64_t m_validation_weight_left;
 
@@ -241,6 +276,23 @@ inline constexpr size_t WITNESS_V1_TAPROOT_SIZE = 32;
 
 inline constexpr uint8_t TAPROOT_LEAF_MASK = 0xfe;
 inline constexpr uint8_t TAPROOT_LEAF_TAPSCRIPT = 0xc0;
+// QOP (witness version 3) leaf versions and hash type (spec 3 and 4)
+inline constexpr uint8_t QOP_LEAF_E = 0xe2;
+inline constexpr uint8_t QOP_LEAF_W = 0xe4;
+/** Signature-cache digest kinds: the two leaf versions, the tree form of W (0xe5, never a leaf version since
+ *  leaf versions are even). */
+inline constexpr uint8_t QOP_CACHE_KIND_E = QOP_LEAF_E;
+inline constexpr uint8_t QOP_CACHE_KIND_W_TREE = 0xe5;
+inline constexpr uint8_t QOP_CACHE_KIND_W_DATED = 0xe7;
+/** Dated form of W (spec 3.2.1): six stack items, each dpath and epath 4 + 16 * 14 bytes, days per horizon step. */
+inline constexpr size_t QOP_DATED_STACK_ITEMS = 6;
+inline constexpr size_t QOP_DATED_HEIGHT = 14;
+inline constexpr size_t QOP_DATED_PATH_SIZE = 4 + 16 * QOP_DATED_HEIGHT;
+inline constexpr int64_t QOP_BLOCKS_PER_DAY = 144;
+/** A dated spend may spend only coins created at least this many blocks below its horizon (spec 5). */
+inline constexpr int64_t QOP_DATED_MATURITY = 100;
+inline constexpr uint8_t QOP_SIGHASH_TXWIDE = 0x04;
+inline constexpr size_t QOP_W_SIG_SIZE = 266;
 inline constexpr size_t TAPROOT_CONTROL_BASE_SIZE = 33;
 inline constexpr size_t TAPROOT_CONTROL_NODE_SIZE = 32;
 inline constexpr size_t TAPROOT_CONTROL_MAX_NODE_COUNT = 128;
@@ -281,6 +333,33 @@ public:
     }
 
     virtual bool CheckSchnorrSignature(std::span<const unsigned char> sig, std::span<const unsigned char> pubkey, SigVersion sigversion, ScriptExecutionData& execdata, ScriptError* serror = nullptr) const
+    {
+        return false;
+    }
+
+    /** QOP (spec 3.1, 3.2, qop-scripts.md section 1): split the hash type off `sig` (a signature of `base` bytes, or base + 1 with a
+     *  non-zero hash type) and compute the message it signs. Hash type 0x04 only with sigversion TAPROOT. */
+    virtual bool QOPMessage(std::span<const unsigned char>& sig, size_t base, SigVersion sigversion, ScriptExecutionData& execdata, uint256& m) const
+    {
+        return false;
+    }
+
+    /** QOP signature cache: `digest` identifies a check (leaf, message, witness items, commitment) that passed. */
+    virtual bool QOPCacheHit(const uint256& digest) const
+    {
+        return false;
+    }
+
+    virtual void QOPCacheStore(const uint256& digest) const {}
+
+    /** QOP: record a fact, an open fact or a follower for the spent program (spec 5). */
+    virtual bool QOPRecord(QOPRecordKind kind, std::span<const unsigned char> program) const
+    {
+        return false;
+    }
+
+    /** QOP: record a dated W spend of the spent program (spec 3.2.1, 5): its day and whether it is a 0x04 lead. */
+    virtual bool QOPRecordDated(std::span<const unsigned char> program, uint64_t day, bool lead) const
     {
         return false;
     }
@@ -332,6 +411,9 @@ public:
     bool CheckSchnorrSignature(std::span<const unsigned char> sig, std::span<const unsigned char> pubkey, SigVersion sigversion, ScriptExecutionData& execdata, ScriptError* serror = nullptr) const override;
     bool CheckLockTime(const CScriptNum& nLockTime) const override;
     bool CheckSequence(const CScriptNum& nSequence) const override;
+    bool QOPMessage(std::span<const unsigned char>& sig, size_t base, SigVersion sigversion, ScriptExecutionData& execdata, uint256& m) const override;
+    bool QOPRecord(QOPRecordKind kind, std::span<const unsigned char> program) const override;
+    bool QOPRecordDated(std::span<const unsigned char> program, uint64_t day, bool lead) const override;
 };
 
 using TransactionSignatureChecker = GenericTransactionSignatureChecker<CTransaction>;
@@ -363,10 +445,48 @@ public:
     {
         return m_checker.CheckSequence(nSequence);
     }
+    bool QOPMessage(std::span<const unsigned char>& sig, size_t base, SigVersion sigversion, ScriptExecutionData& execdata, uint256& m) const override
+    {
+        return m_checker.QOPMessage(sig, base, sigversion, execdata, m);
+    }
+    bool QOPCacheHit(const uint256& digest) const override
+    {
+        return m_checker.QOPCacheHit(digest);
+    }
+    void QOPCacheStore(const uint256& digest) const override
+    {
+        m_checker.QOPCacheStore(digest);
+    }
+    bool QOPRecord(QOPRecordKind kind, std::span<const unsigned char> program) const override
+    {
+        return m_checker.QOPRecord(kind, program);
+    }
+    bool QOPRecordDated(std::span<const unsigned char> program, uint64_t day, bool lead) const override
+    {
+        return m_checker.QOPRecordDated(program, day, lead);
+    }
 };
 
 /** Compute the BIP341 tapleaf hash from leaf version & script. */
 uint256 ComputeTapleafHash(uint8_t leaf_version, std::span<const unsigned char> script);
+/** QOP facts-and-followers rule (spec 5), checked once every input of the transaction has passed. */
+bool QOPTxRuleOK(const PrecomputedTransactionData& txdata);
+/** Outcome of the dated-spend rule: EARLY when the spend is below the horizon T of a dated input, HORIZON when a coin it spends
+ *  was created above T - QOP_DATED_MATURITY. EARLY is reported first when both apply. */
+enum class QOPDatedResult { OK, EARLY, HORIZON };
+/** QOP dated-spend rule (spec 5), checked once every input has passed: the spend is at height `spend_height` (the height of the
+ *  block, or of the next block for the mempool) or above the horizon T = b0 + 144 t of each dated input, and the spent coin of
+ *  each dated input, and of each follower of a dated lead, was created at height T - QOP_DATED_MATURITY or below. `coin_heights`
+ *  are those the coins view reported (the height a coin created in the block under validation has, or for an unconfirmed parent
+ *  the MEMPOOL_HEIGHT marker); a marked coin counts as `spend_height`, the height of the block that would confirm it. b0 is the
+ *  activation height of QOP. */
+QOPDatedResult QOPDatedRuleOK(const PrecomputedTransactionData& txdata, int64_t b0, int64_t spend_height);
+/** Policy (not consensus): whether a dated input, or a follower of a dated lead, spends a coin that is still unconfirmed. Such a
+ *  transaction stays out of the mempool, since the block that confirms the parent may lie at or above the horizon. */
+bool QOPDatedUnconfirmed(const PrecomputedTransactionData& txdata);
+/** Whether the script checks of this transaction saw a dated spend. Such a transaction must not enter the script execution cache,
+ *  which keys on the witness hash alone while the dated rule also depends on coin heights. */
+bool QOPHasDated(const PrecomputedTransactionData& txdata);
 /** Compute the BIP341 tapbranch hash from two branches.
   * Spans must be 32 bytes each. */
 uint256 ComputeTapbranchHash(std::span<const unsigned char> a, std::span<const unsigned char> b);

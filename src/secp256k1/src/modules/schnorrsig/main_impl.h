@@ -253,4 +253,32 @@ int secp256k1_schnorrsig_verify(const secp256k1_context* ctx, const unsigned cha
            secp256k1_fe_equal(&rx, &r.x);
 }
 
+/* P = e^-1 (s G - R), with R the even-y point of sig64[0:32]. One ecmult, like verification. */
+int secp256k1_schnorrsig_recover(const secp256k1_context* ctx, secp256k1_pubkey *pubkey, const unsigned char *sig64, const unsigned char *e32) {
+    secp256k1_scalar s, e, einv, na, ng;
+    secp256k1_fe rx;
+    secp256k1_ge r, p;
+    secp256k1_gej rj, pj;
+    int overflow;
+    VERIFY_CHECK(ctx != NULL);
+    ARG_CHECK(pubkey != NULL);
+    ARG_CHECK(sig64 != NULL);
+    ARG_CHECK(e32 != NULL);
+    if (!secp256k1_fe_set_b32_limit(&rx, &sig64[0])) return 0;
+    if (!secp256k1_ge_set_xo_var(&r, &rx, 0)) return 0;
+    secp256k1_scalar_set_b32(&s, &sig64[32], &overflow);
+    if (overflow) return 0;
+    secp256k1_scalar_set_b32(&e, e32, &overflow);
+    if (secp256k1_scalar_is_zero(&e)) return 0;
+    secp256k1_scalar_inverse_var(&einv, &e);
+    secp256k1_scalar_negate(&na, &einv);
+    secp256k1_scalar_mul(&ng, &s, &einv);
+    secp256k1_gej_set_ge(&rj, &r);
+    secp256k1_ecmult(&pj, &rj, &na, &ng);
+    secp256k1_ge_set_gej_var(&p, &pj);
+    if (secp256k1_ge_is_infinity(&p)) return 0;
+    secp256k1_pubkey_save(pubkey, &p);
+    return 1;
+}
+
 #endif

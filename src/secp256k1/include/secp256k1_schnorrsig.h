@@ -172,6 +172,24 @@ SECP256K1_API SECP256K1_WARN_UNUSED_RESULT int secp256k1_schnorrsig_verify(
     const secp256k1_xonly_pubkey *pubkey
 ) SECP256K1_ARG_NONNULL(1) SECP256K1_ARG_NONNULL(2) SECP256K1_ARG_NONNULL(5);
 
+/** Recover the public key of a key-recovery Schnorr signature (QOP leaf 0xe2).
+ *
+ *  Computes P = e^-1 (s*G - R), where R is the even-y point with x-coordinate sig64[0:32] and s = sig64[32:64].
+ *  The challenge e is supplied by the caller (it does not commit to P) and is reduced modulo the group order.
+ *
+ *  Returns: 1 if P was recovered; 0 if R_x is not on the curve, s overflows, e is zero, or P is infinity.
+ *  Args:    ctx:    pointer to a context object.
+ *  Out:     pubkey: the recovered public key.
+ *  In:      sig64:  the 64-byte signature.
+ *           e32:    the 32-byte challenge.
+ */
+SECP256K1_API SECP256K1_WARN_UNUSED_RESULT int secp256k1_schnorrsig_recover(
+    const secp256k1_context *ctx,
+    secp256k1_pubkey *pubkey,
+    const unsigned char *sig64,
+    const unsigned char *e32
+) SECP256K1_ARG_NONNULL(1) SECP256K1_ARG_NONNULL(2) SECP256K1_ARG_NONNULL(3) SECP256K1_ARG_NONNULL(4);
+
 #ifdef __cplusplus
 }
 #endif
